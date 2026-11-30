@@ -1,0 +1,32 @@
+﻿{
+  "QQSearchPoster": {
+    "name": "QQ搜索海报增强",
+    "description": "类tg式qq交互增强",
+    "labels": "消息通知,QQ,搜索",
+    "version": "3.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "chenlu964",
+    "homepage": "https://github.com/chenlu964/MoviePilot-Plugins",
+    "level": 1,
+    "v3": true,
+    "system_version": ">=3.0.0,<4.0.0",
+    "history": {
+      "v3.0.0": "完善点击交互体验"
+    }
+  },
+  "QQCommandMenu": {
+    "name": "QQ命令菜单下发",
+    "description": "原生菜单与斜杠指令面板，一次下发，无需常驻。",
+    "labels": "QQ,菜单,命令",
+    "version": "3.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "chenlu964",
+    "homepage": "https://github.com/chenlu964/MoviePilot-Plugins",
+    "level": 1,
+    "v3": true,
+    "system_version": ">=3.0.0,<4.0.0",
+    "history": {
+      "v3.0.0": "单次下发，无需常驻，智能体菜单选择下发"
+    }
+  }
+}
