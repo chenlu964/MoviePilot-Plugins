@@ -211,7 +211,7 @@ class QQSearchPoster(_PluginBase):
     plugin_name = "QQ搜索海报增强"
     plugin_desc = "类tg式qq交互增强"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.0.0"
+    plugin_version = "3.0.1"
     plugin_author = "chenlu964"
     author_url = "https://github.com/chenlu964"
     plugin_config_prefix = "qqsearchposter_"
@@ -333,7 +333,7 @@ class QQSearchPoster(_PluginBase):
                 for obj, name, original, patched in patches:
                     setattr(patched, _OWNER, self)
                     setattr(obj, name, patched)
-            self._status = "已启用 v3.0.0：类tg式qq机器人，增加交互体验。"
+            self._status = "已启用 v3.0.1：类tg式qq机器人，增加交互体验。"
             logger.info(f"[QQ搜索海报] {self._status}")
         except Exception as error:
             self.stop_service()
