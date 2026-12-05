@@ -4,7 +4,7 @@ from . import panels as _panels
 
 
 class QQCommandMenu(_native.QQCommandMenu):
-    plugin_version = "3.0.0"
+    plugin_version = "3.0.1"
     plugin_desc = "原生菜单与斜杠指令面板，一次下发，无需常驻。"
     plugin_author = "chenlu964"
     author_url = "https://github.com/chenlu964"
@@ -89,13 +89,16 @@ class QQCommandMenu(_native.QQCommandMenu):
             self._log(run_id, "面板任务失败", reason)
             results.append({"name": "指令面板", "status": "failed", "message": reason})
         finally:
+            run_time = _native.now_text()
             summary = "面板结束：" + "，".join(f"{label}={sum(item['status'] == state for item in results)}"
                 for label, state in (("成功", "success"), ("跳过", "skipped"), ("失败", "failed")))
             self._status = summary + "；一次性开关已关闭"
             try:
-                self.save_data("panel_last_run", {"summary": self._status, "results": results})
+                self.save_data("panel_last_run", {"time": run_time, "summary": self._status, "results": results})
             except Exception as error:
                 self._log(run_id, "面板结果保存失败", "异常类型=" + type(error).__name__ + "；不自动重发")
+            _native.record_history(self, "指令面板", results, run_time,
+                                   fallback_error=None if results else self._status)
             _native._RUN_LOCK.release()
 
     def get_form(self):
@@ -104,7 +107,7 @@ class QQCommandMenu(_native.QQCommandMenu):
         content[0]["props"]["label"] = "下发原生菜单（仅执行一次）"
         content.insert(1, {"component": "VSwitch", "props": {"model": "panel_once", "label": "下发指令面板（仅执行一次）"}})
         content.insert(2, {"component": "VSwitch", "props": {"model": "include_agent", "label": "底部菜单包含智能体"}})
-        content[-1]["props"]["text"] = ("原生菜单与指令面板开关独立、保存后自动关闭。底部菜单为全量覆盖（先备份最近5份），"
+        content[-1]["text"] = ("原生菜单与指令面板开关独立、保存后自动关闭。底部菜单为全量覆盖（先备份最近5份），"
             "仅包含核心内置命令与站点签到（不生成其他插件菜单），管理超5项自动拆出更多管理，智能体可单独开关；"
             "指令面板下发核心短命令、站点签到及/ai、/noai、/apply，仅更新本插件标记面板，不删除其他面板。执行权限仍由宿主检查。")
         defaults["panel_once"] = False
@@ -112,14 +115,4 @@ class QQCommandMenu(_native.QQCommandMenu):
         return form, defaults
 
     def get_page(self):
-        page = super().get_page()
-        try:
-            data = self.get_data("panel_last_run") or {}
-        except Exception:
-            data = {}
-        if data.get("summary"):
-            page.append({"component": "VAlert", "props": {"type": "info", "text": data["summary"]}})
-        for result in data.get("results", []):
-            page.append({"component": "VAlert", "props": {"type": "warning" if result["status"] == "failed" else "info",
-                "text": result["name"] + "：" + result["message"]}})
-        return page
+        return _native.build_history_page(_native.collect_history_entries(self))

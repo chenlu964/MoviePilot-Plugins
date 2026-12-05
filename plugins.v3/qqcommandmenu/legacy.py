@@ -13,6 +13,135 @@ from .menu import build_menu
 from .transport import MenuAPIError, menu_request
 
 _RUN_LOCK = threading.Lock()
+MAX_RUN_HISTORY = 10
+_STATUS_META = {
+    "success": ("成功", "success"),
+    "skipped": ("跳过", "default"),
+    "failed": ("失败", "error"),
+}
+
+
+def now_text():
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_time(value):
+    text = str(value or "").strip()
+    if not text:
+        return "-"
+    try:
+        parsed = datetime.fromisoformat(text)
+        return parsed.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return text[:19].replace("T", " ")
+
+
+def clean_result_message(message):
+    text = str(message or "").strip()
+    for suffix in ("；展示以客户端为准", "，实际展示以客户端为准"):
+        text = text.replace(suffix, "")
+    return text
+
+
+def record_history(plugin, kind, results, timestamp=None, fallback_error=None):
+    """按倒序保留最近10条脱敏执行记录，不记录密钥或完整菜单内容。"""
+    ts = format_time(timestamp or now_text())
+    try:
+        existing = plugin.get_data("run_history")
+    except Exception:
+        existing = []
+    existing = [item for item in existing if isinstance(item, dict)] if isinstance(existing, list) else []
+    new_items = []
+    for item in results or []:
+        if not isinstance(item, dict):
+            continue
+        new_items.append({
+            "time": ts,
+            "kind": str(kind),
+            "name": str(item.get("name") or kind),
+            "status": str(item.get("status") or "failed"),
+            "message": clean_result_message(item.get("message") or ""),
+        })
+    if not new_items and fallback_error:
+        new_items.append({
+            "time": ts,
+            "kind": str(kind),
+            "name": str(kind),
+            "status": "failed",
+            "message": clean_result_message(fallback_error),
+        })
+    if not new_items:
+        return
+    merged = (list(reversed(new_items)) + existing)[:MAX_RUN_HISTORY]
+    try:
+        plugin.save_data("run_history", merged)
+    except Exception:
+        pass
+
+
+def collect_history_entries(plugin):
+    """优先读取run_history；刚升级尚无新历史时兼容回退到旧last_run/panel_last_run。"""
+    try:
+        stored = plugin.get_data("run_history")
+    except Exception:
+        stored = None
+    if isinstance(stored, list) and stored:
+        return [item for item in stored if isinstance(item, dict)][:MAX_RUN_HISTORY]
+    fallback = []
+    for key, kind in (("panel_last_run", "指令面板"), ("last_run", "底部菜单")):
+        try:
+            data = plugin.get_data(key) or {}
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            continue
+        ts = format_time(data.get("time")) if data.get("time") else "-"
+        for item in data.get("results") or []:
+            if isinstance(item, dict):
+                fallback.append({
+                    "time": ts,
+                    "kind": kind,
+                    "name": str(item.get("name") or kind),
+                    "status": str(item.get("status") or "failed"),
+                    "message": clean_result_message(item.get("message") or ""),
+                })
+    return fallback[:MAX_RUN_HISTORY]
+
+
+def build_history_page(entries):
+    """极简无色块表格展示最近执行记录（最多10条）。"""
+    if not entries:
+        return [{"component": "div", "props": {"class": "text-body-2 text-medium-emphasis pa-4 text-center"},
+                 "text": "暂无执行记录"}]
+    rows = []
+    for item in entries[:MAX_RUN_HISTORY]:
+        label, color = _STATUS_META.get(str(item.get("status") or ""), ("未知", "default"))
+        rows.append({"component": "tr", "content": [
+            {"component": "td", "props": {"class": "text-caption text-medium-emphasis text-no-wrap"},
+             "text": format_time(item.get("time"))},
+            {"component": "td", "props": {"class": "text-body-2 text-no-wrap"},
+             "text": str(item.get("kind") or "-")},
+            {"component": "td", "props": {"class": "text-body-2 text-no-wrap"},
+             "text": str(item.get("name") or "-")},
+            {"component": "td", "props": {"class": "text-no-wrap"}, "content": [
+                {"component": "VChip", "props": {"size": "x-small", "variant": "outlined", "color": color}, "text": label}
+            ]},
+            {"component": "td", "props": {"class": "text-body-2"},
+             "text": clean_result_message(item.get("message") or "-")},
+        ]})
+    return [
+        {"component": "div", "props": {"class": "text-caption text-medium-emphasis mb-2"},
+         "text": f"最近 {len(rows)} 条执行记录（最多保留 {MAX_RUN_HISTORY} 条）"},
+        {"component": "VTable", "props": {"hover": True, "density": "comfortable"}, "content": [
+            {"component": "thead", "content": [
+                {"component": "tr", "content": [
+                    {"component": "th", "props": {"class": "text-left text-caption text-medium-emphasis text-no-wrap"}, "text": title}
+                    for title in ("时间", "类型", "机器人", "状态", "执行结果")
+                ]}
+            ]},
+            {"component": "tbody", "content": rows},
+        ]},
+    ]
 
 
 def notification_configs():
@@ -126,6 +255,8 @@ class QQCommandMenu(_PluginBase):
                 self.save_data("last_run", summary)
             except Exception as error:
                 self._log(run_id, "结果保存失败", f"exception={type(error).__name__}；不重发菜单")
+            record_history(self, "底部菜单", summary["results"], summary.get("time"),
+                           fallback_error=None if summary["results"] else self._status)
             _RUN_LOCK.release()
 
     def _publish(self, settings, app_key, menu, run_id, result, cancel):
@@ -186,20 +317,9 @@ class QQCommandMenu(_PluginBase):
             {"component": "VSwitch", "props": {"model": "enabled", "label": "下发菜单（仅执行一次）"}},
             {"component": "VSelect", "props": {"model": "clients", "label": "生成命令菜单的QQ机器人", "items": options,
                 "multiple": True, "chips": True, "closableChips": True}},
-            {"component": "VAlert", "props": {"type": "info", "variant": "tonal",
-                "text": "按企微规则生成前3类、每类5项。保存后开关自动关闭，保留所选机器人。会覆盖其QQ单聊全局菜单并先备份；QQ点击填入指令后需发送，权限由宿主检查。"}}
+            {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-2"},
+             "text": "保存后开关自动关闭，保留所选机器人。会覆盖其QQ单聊全局菜单并先备份；QQ点击填入指令后需发送，权限由宿主检查。"}
         ]}], {"enabled": False, "clients": []}
 
     def get_page(self):
-        try:
-            data = self.get_data("last_run") or {}
-        except Exception:
-            data = {}
-        text = getattr(self, "_status", "一次性插件，无后台任务")
-        if data.get("summary"):
-            text = data["summary"] + "（" + str(data.get("time", "")) + "）"
-        page = [{"component": "VAlert", "props": {"type": "info", "text": text}}]
-        for result in data.get("results", []):
-            page.append({"component": "VAlert", "props": {"type": "warning" if result["status"] == "failed" else "info",
-                "text": result["name"] + "：" + result["message"]}})
-        return page
+        return build_history_page(collect_history_entries(self))
