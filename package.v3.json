@@ -3,7 +3,7 @@
     "name": "QQ搜索海报增强",
     "description": "类tg式qq交互增强",
     "labels": "消息通知,QQ,搜索",
-    "version": "3.0.1",
+    "version": "3.0.2",
     "icon": "Moviepilot_A.png",
     "author": "chenlu964",
     "homepage": "https://github.com/chenlu964/MoviePilot-Plugins",
@@ -11,6 +11,7 @@
     "v3": true,
     "system_version": ">=3.0.0,<4.0.0",
     "history": {
+      "v3.0.2": "精简配置界面，仅保留启用开关",
       "v3.0.1": "优化私聊按钮回调响应速度，减少偶发超时提示",
       "v3.0.0": "完善点击交互体验"
     }
