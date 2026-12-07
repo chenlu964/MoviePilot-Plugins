@@ -9,7 +9,7 @@
     "homepage": "https://github.com/chenlu964/MoviePilot-Plugins",
     "level": 1,
     "v3": true,
-    "system_version": ">=3.0.0,<4.0.0",
+    "system_version": ">=3.1.8,<4.0.0",
     "history": {
       "v3.0.2": "精简配置界面，仅保留启用开关",
       "v3.0.1": "优化私聊按钮回调响应速度，减少偶发超时提示",
