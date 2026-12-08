@@ -328,6 +328,21 @@ def prepare_patches(plugin, client, module):
         if extras.get("formatted_texts"):
             extras["formatted_texts"] = [without_transfer_links(part) for part in extras["formatted_texts"]]
         values["kwargs"] = extras
+        if _SEND.get() is None and not extras.get("formatted_texts") and not interaction_buttons(extras.get("buttons")):
+            from .tgstyle import _DOWNLOADING_TITLE, render_downloading
+            if _DOWNLOADING_TITLE.fullmatch(str(values.get("title") or "").strip()):
+                live_tasks = None
+                try:
+                    download_chain = getattr(importlib.import_module("app.chain.download"), "DownloadChain", None)
+                    if callable(download_chain):
+                        live_tasks = download_chain().downloading() or None
+                except Exception:
+                    live_tasks = None
+                downloading = render_downloading(values.get("title"), values.get("text"), tasks=live_tasks)
+                if downloading:
+                    values["title"], rendered_chunks = downloading
+                    extras["formatted_texts"] = rendered_chunks
+                    values["kwargs"] = extras
         if _SEND.get() is not None or not interaction_buttons(extras.get("buttons")):
             return send_original(*bound.args, **bound.kwargs)
         transfer = next((match for button in interaction_buttons(extras["buttons"])
@@ -342,6 +357,9 @@ def prepare_patches(plugin, client, module):
                     extras["formatted_texts"] = [*chunks[:-1], chunks[-1] + f"\n\n如果按钮不可用，可以回复 {command}"]
             values["text"] = text
         # 下载目录等原生文本保留宿主格式，只补提示和键盘；普通无交互通知不接管。
+        is_private = not str(values.get("userid") or "").startswith("group:")
+        slash_buttons = [button for button in interaction_buttons(extras["buttons"])
+                         if SLASH_CALLBACK.fullmatch(str(button.get("callback_data", "")))]
         if media_buttons(extras["buttons"]):
             footer = hints(extras["buttons"], userid=values.get("userid"))
             values["text"] = str(values.get("text") or "") + "\n\n" + footer
@@ -349,24 +367,21 @@ def prepare_patches(plugin, client, module):
                 chunks = list(extras["formatted_texts"])
                 chunks[-1] += "\n\n" + _escape(footer)
                 extras["formatted_texts"] = chunks
-        elif (native and not str(values.get("userid") or "").startswith("group:")
-              and any(SLASH_CALLBACK.fullmatch(str(button.get("callback_data", "")))
-                      for button in interaction_buttons(extras["buttons"]))):
-            # 仅精简带可用按钮管理页的总帮助，不删等待ID、确认、错误、授权、智能助手或操作结果。
-            def concise(text):
-                return "\n".join("操作：点击下方按钮。" if line.strip().startswith("可输入：") else line
-                                 for line in str(text or "").split("\n"))
-            values["text"] = concise(values.get("text"))
-            if extras.get("formatted_texts"):
-                extras["formatted_texts"] = [concise(part) for part in extras["formatted_texts"]]
-        if (not str(values.get("userid") or "").startswith("group:") and not extras.get("formatted_texts")
-                and any(str(button.get("callback_data", "")).startswith("subscribes:")
-                        for button in interaction_buttons(extras["buttons"]))):
-            from .subscriptions import render_list
-            formatted = render_list(values.get("text"))
-            if formatted:
-                extras["formatted_texts"] = [formatted]
-                values["text"] = re.sub(r"(?m)^([1-9][0-9]*)\.\s+", r"ID：\1 · ", str(values.get("text") or ""))
+        if is_private and not extras.get("formatted_texts") and slash_buttons:
+            from .tgstyle import has_inline_command_hints, inline_command_links, render_sites
+            use_table = bool(getattr(plugin, "_markdown_table", False))
+            if any(str(button.get("callback_data", "")).startswith("subscribes:") for button in slash_buttons):
+                from .subscriptions import render_list
+                formatted = render_list(values.get("text"), table=use_table)
+                if formatted:
+                    extras["formatted_texts"] = [formatted]
+                    values["text"] = re.sub(r"(?m)^([1-9][0-9]*)\.\s+", r"ID：\1 · ", str(values.get("text") or ""))
+            elif any(str(button.get("callback_data", "")).startswith("sites:") for button in slash_buttons):
+                formatted = render_sites(values.get("text"), table=use_table)
+                if formatted:
+                    extras["formatted_texts"] = [formatted]
+            if not extras.get("formatted_texts") and has_inline_command_hints(values.get("text")):
+                extras["formatted_texts"] = [inline_command_links(values.get("text"))]
         ctx = {"id": inherited["id"] if inherited else uuid.uuid4().hex[:8],
                "started": inherited["started"] if inherited else time.monotonic(), "validated": 0,
                "banner": None, "use_host_markdown": True, "keyboard": client._build_keyboard(extras["buttons"]),

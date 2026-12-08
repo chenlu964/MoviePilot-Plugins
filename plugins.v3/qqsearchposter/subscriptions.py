@@ -70,26 +70,79 @@ def reply_command(plugin, incoming):
     return f"/subscribes {action} {text}"
 
 
-def render_list(text):
-    """避免QQ有序列表自动编号；只使用官方支持的引用块/加粗/分隔线。"""
-    rows, footer = [], []
-    for line in str(text or "").splitlines():
-        if line.strip().startswith("|"):
+def _cell(value):
+    text = _escape(value, brackets=False).replace("|", r"\|")
+    return text or "-"
+
+
+def _clean_state(value):
+    text = str(value or "").strip()
+    if text.startswith(("状态：", "状态:")):
+        text = text[3:].strip()
+    return text or "-"
+
+
+def render_list(text, *, table=False):
+    """输出 QQ 引用卡片（默认）或原生 Markdown 表格，避免有序列表自动重排并保留数据库真实 ID。"""
+    from .tgstyle import has_inline_command_hints, inline_command_links
+    entries, footer = [], []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("|"):
             cells = [cell.strip().replace("\\|", "|").replace("<br>", " ")
-                     for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+                     for cell in re.split(r"(?<!\\)\|", line.strip("|"))]
             if cells and (cells[0] == "ID" or re.fullmatch(r":?-{3,}:?", cells[0])):
+                continue
+            if len(cells) >= 6 and cells[0].isdigit() and int(cells[0]) > 0:
+                item_id, name, kind, year, progress, state = cells[:6]
+                title = f"{name}（{year}）" if year and year != "-" and year not in name else name
+                entries.append((item_id, title, kind, progress, _clean_state(state)))
                 continue
             if len(cells) >= 2 and cells[0].isdigit() and int(cells[0]) > 0:
                 line = cells[0] + ". " + " | ".join(cells[1:])
-        match = ROW.fullmatch(line.strip())
+        match = ROW.fullmatch(line)
         if match:
             item_id, content = match.groups()
-            parts = content.rsplit(" | ", 3)
-            rows.append(f"> **ID：{item_id}** · {_escape(parts[0])}" +
-                        ("\n> " + _escape(" · ".join(parts[1:])) if len(parts) > 1 else ""))
+            parts = [part.strip() for part in content.rsplit(" | ", 3)]
+            title = parts[0] if parts else "-"
+            kind = parts[1] if len(parts) > 1 else ""
+            progress = parts[2] if len(parts) > 2 else ""
+            state = _clean_state(parts[3]) if len(parts) > 3 else ""
+            entries.append((item_id, title, kind, progress, state))
         else:
-            safe = _escape(line.replace("`", ""))
-            footer.append("**" + safe + "**" if line.strip().startswith("当前操作：") else safe)
-    if not rows:
+            if line.startswith("当前操作："):
+                footer.append("**" + _escape(line.replace("`", ""), brackets=False) + "**")
+            elif has_inline_command_hints(line):
+                footer.append(inline_command_links(line))
+            else:
+                footer.append(_escape(line.replace("`", ""), brackets=False))
+    if not entries:
         return None
-    return "\n\n".join(rows) + "\n\n***\n\n" + "\n".join(footer).strip()
+    tail = "\n".join(item for item in footer if item).strip()
+    if table:
+        table_rows = [
+            f"| {_cell(item_id)} | {_cell(title)} | {_cell(kind)} | {_cell(progress)} | {_cell(state)} |"
+            for item_id, title, kind, progress, state in entries
+        ]
+        body = "\n".join([
+            "| ID | 名称 | 类型 | 进度 | 状态 |",
+            "| --- | --- | --- | --- | --- |",
+            *table_rows,
+        ])
+        return body + (f"\n\n{tail}" if tail else "")
+    cards = []
+    for item_id, title, kind, progress, state in entries:
+        details = []
+        if kind:
+            details.append(_escape(kind, brackets=False))
+        if progress and progress != kind:
+            details.append(_escape(progress, brackets=False))
+        if state and state != "-":
+            details.append(f"状态：{_escape(state, brackets=False)}")
+        cards.append(
+            f"> **ID：{item_id}** · {_escape(title, brackets=False)}"
+            + (f"\n> {' · '.join(details)}" if details else "")
+        )
+    return "\n\n".join(cards) + (f"\n\n***\n\n{tail}" if tail else "")

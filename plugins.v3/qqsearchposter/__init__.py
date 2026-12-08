@@ -18,9 +18,10 @@ _SEND = ContextVar("qqsearchposter_send", default=None)
 _BUTTONS = ContextVar("qqsearchposter_buttons", default=None)
 
 
-def _escape(value):
+def _escape(value, *, brackets=True):
     text = " ".join(str(value or "").split())
-    for char in ("\\", "*", "_", "[", "]", "`", "<", ">", "#"):
+    chars = ("\\", "*", "_", "~", "[", "]", "`", "<", ">", "#") if brackets else ("\\", "*", "_", "~", "`", "<", ">", "#")
+    for char in chars:
         text = text.replace(char, "\\" + char)
     return text
 
@@ -67,15 +68,15 @@ class _APIError(ValueError):
 
 
 def _request(api, token, context, path, body, stage, method="POST"):
-    from .network import API_BASE, requests, response_shape
+    from .network import API_BASE, direct_delete, direct_post, response_shape
     _report(context, stage + "请求", f"开始{method}，超时30秒；凭证、目标ID、引用token和签名链接不输出")
     status, code, trace, fallback = 0, "unknown", "unknown", None
     try:
         headers = {"Authorization": f"QQBot {token}", "Content-Type": "application/json"}
         if method == "DELETE":
-            response = requests.delete(API_BASE + path, headers=headers, timeout=30, allow_redirects=False)
+            response = direct_delete(API_BASE + path, headers=headers, timeout=30)
         else:
-            response = api.RequestUtils(timeout=30).post_res(API_BASE + path, json=body, headers=headers)
+            response = direct_post(api, API_BASE + path, body=body, headers=headers, timeout=30)
         if response is None:
             raise ValueError("empty response")
         status = response.status_code
@@ -143,7 +144,7 @@ def _send_transfer_notice(request, path, body, notice, report):
 
 
 def _send_native(api, values, context):
-    from .network import upload_material, cleanup_material, error_reason
+    from .network import upload_material, cleanup_material, error_reason, schedule_cleanup
     context["pending"] = False
     report = lambda stage, message: _report(context, stage, message)
     request = lambda path, body, stage, **kwargs: _request(api, values["access_token"], context, path, body, stage, **kwargs)
@@ -198,11 +199,16 @@ def _send_native(api, values, context):
     finally:
         # 仅清理本次新建素材；已接受的正常消息已被QQ转存。异步/不明确时保留。
         if owned and not context.get("pending") and not ambiguous:
-            for image_id in owned:
-                try:
-                    cleanup_material(image_id, request, report)
-                except Exception as error:
-                    report("素材释放", f"清理未完成 exception={type(error).__name__}；不影响已发送消息，不删除其他素材")
+            to_delete = list(owned)
+
+            def _cleanup_async():
+                for image_id in to_delete:
+                    try:
+                        cleanup_material(image_id, request, report)
+                    except Exception as error:
+                        report("素材释放", f"清理未完成 exception={type(error).__name__}；不影响已发送消息，不删除其他素材")
+
+            schedule_cleanup(_cleanup_async)
         elif owned:
             report("素材释放", "消息异步或结果不明确，暂保留本次素材；注意平台100张配额")
 
@@ -211,7 +217,7 @@ class QQSearchPoster(_PluginBase):
     plugin_name = "QQ搜索海报增强"
     plugin_desc = "类tg式qq交互增强"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.0.2"
+    plugin_version = "3.0.3"
     plugin_author = "chenlu964"
     author_url = "https://github.com/chenlu964"
     plugin_config_prefix = "qqsearchposter_"
@@ -220,7 +226,9 @@ class QQSearchPoster(_PluginBase):
 
     def init_plugin(self, config=None):
         self.stop_service()
-        self._enabled = (config or {}).get("enabled") in (True, 1, "true", "True", "1")
+        cfg = config or {}
+        self._enabled = cfg.get("enabled") in (True, 1, "true", "True", "1")
+        self._markdown_table = cfg.get("markdown_table") in (True, 1, "true", "True", "1")
         if not self._enabled:
             return
         try:
@@ -235,7 +243,7 @@ class QQSearchPoster(_PluginBase):
                 raise RuntimeError("QQ上层媒体接口不兼容")
             if set(api_signature.parameters) != {"access_token", "method", "path", "body", "timeout"}:
                 raise RuntimeError("QQ API接口不兼容")
-            if not callable(getattr(client, "_build_keyboard", None)) or "formatted_texts" not in client.send_msg.__code__.co_consts:
+            if not callable(getattr(client, "_build_keyboard", None)) or "formatted_texts" not in inspect.unwrap(client.send_msg).__code__.co_consts:
                 raise RuntimeError("QQ缺少原生键盘/富文本能力")
             if any(getattr(f, _OWNER, None) for f in (media_original, route_original, api_original)):
                 raise RuntimeError("另一实例已启用，请勿创建分身")
@@ -333,7 +341,7 @@ class QQSearchPoster(_PluginBase):
                 for obj, name, original, patched in patches:
                     setattr(patched, _OWNER, self)
                     setattr(obj, name, patched)
-            self._status = "已启用 v3.0.2"
+            self._status = "已启用 v3.0.3"
             logger.info(f"[QQ搜索海报] {self._status}")
         except Exception as error:
             self.stop_service()
@@ -344,7 +352,10 @@ class QQSearchPoster(_PluginBase):
         self._enabled = False
         with _LOCK:
             from .callbacks import restore_gateway_callbacks
+            from .network import close_direct_sessions, shutdown_cleanup
             restore_gateway_callbacks(self)
+            shutdown_cleanup()
+            close_direct_sessions()
             for obj, name, original, patched in getattr(self, "_patches", []):
                 if getattr(obj, name) is patched:
                     setattr(obj, name, original)
@@ -366,9 +377,30 @@ class QQSearchPoster(_PluginBase):
             {"component": "VRow", "content": [
                 {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
                     {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}
+                ]},
+                {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                    {"component": "VSwitch", "props": {"model": "markdown_table", "label": "Markdown渲染"}}
+                ]}
+            ]},
+            {"component": "VRow", "content": [
+                {"component": "VCol", "props": {"cols": 12}, "content": [
+                    {"component": "VAlert", "props": {
+                        "type": "info",
+                        "variant": "tonal",
+                        "text": "启用插件，然后保存即可；Markdown渲染按需开启。"
+                    }}
+                ]}
+            ]},
+            {"component": "VRow", "content": [
+                {"component": "VCol", "props": {"cols": 12}, "content": [
+                    {"component": "VAlert", "props": {
+                        "type": "info",
+                        "variant": "tonal",
+                        "text": "开启Markdown渲染后站点管理与订阅管理以表格样式呈现，受 QQ 聊天气泡宽度限制需横向滑动查看完整列。"
+                    }}
                 ]}
             ]}
-        ]}], {"enabled": False}
+        ]}], {"enabled": False, "markdown_table": False}
 
     def get_page(self):
         pass

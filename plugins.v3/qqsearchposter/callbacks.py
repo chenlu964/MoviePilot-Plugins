@@ -186,17 +186,18 @@ def prepare_gateway_patches(plugin, client):
             auth = auth_re.fullmatch(command) if auth_re else None
             agent = agent_re.fullmatch(command) if agent_re else None
             plugin_cb = plugin_re.fullmatch(command) if plugin_re else None
+            reject_code = 4
             if transfer:
                 # 整理按钮属于历史记录，没有交互会话。交给原QQ解析器校验实际发言人权限。
-                allowed = event.get("application_id") is not None
+                allowed = str(event.get("application_id", owner._app_id)) == str(owner._app_id)
                 _report(ctx, "原生回调", f"私聊整理动作={transfer[1]}，机器人校验={allowed}")
             elif auth:
                 # 渠道授权按钮面向未授权/待绑定用户，没有交互会话；交由宿主渠道授权链路处理。
-                allowed = event.get("application_id") is not None
+                allowed = str(event.get("application_id", owner._app_id)) == str(owner._app_id)
                 _report(ctx, "原生回调", f"私聊授权动作={auth[1]}，机器人校验={allowed}")
             elif plugin_cb:
                 # 第三方插件按钮由宿主统一权限检查后派发插件事件。
-                allowed = event.get("application_id") is not None
+                allowed = str(event.get("application_id", owner._app_id)) == str(owner._app_id)
                 _report(ctx, "原生回调", f"私聊插件按钮={plugin_cb[1]}，机器人校验={allowed}")
             elif agent:
                 from app.schemas.types import NotificationChannel
@@ -204,8 +205,11 @@ def prepare_gateway_patches(plugin, client):
                     request = callback_request(command, user)
                 except (ImportError, AttributeError):
                     request = None
-                allowed = (request is not None and match_channel(request.channel, NotificationChannel.QQ)
-                           and request.source == owner._config_name)
+                if request is None:
+                    allowed, reject_code = False, 1
+                else:
+                    allowed = (match_channel(request.channel, NotificationChannel.QQ)
+                               and request.source == owner._config_name)
                 _report(ctx, "原生回调", f"私聊智能助手选择已收到，会话归属/通道/来源校验={bool(allowed)}；不发送聊天指令")
             else:
                 from app.schemas.types import NotificationChannel
@@ -213,8 +217,11 @@ def prepare_gateway_patches(plugin, client):
                     request = callback_request(command, user)
                 except (ImportError, AttributeError):
                     request = None
-                allowed = (request is not None and match_channel(request.channel, NotificationChannel.QQ)
-                           and request.source == owner._config_name)
+                if request is None:
+                    allowed, reject_code = False, 1
+                else:
+                    allowed = (match_channel(request.channel, NotificationChannel.QQ)
+                               and request.source == owner._config_name)
                 _report(ctx, "原生回调", f"私聊按钮事件已收到，类型={command.split(':')[0]}，动作={command.split(':')[2]}，会话归属/通道/来源校验={bool(allowed)}；不发送聊天指令")
             from .network import API_BASE, requests
             # 连接建立时的凭证可能已过期，确认请求沿用宿主的令牌缓存和刷新流程。
@@ -232,7 +239,7 @@ def prepare_gateway_patches(plugin, client):
                 requests,
                 API_BASE + "/interactions/" + event_id,
                 {"Authorization": "QQBot " + token, "Content-Type": "application/json"},
-                {"code": 0 if allowed else 4},
+                {"code": 0 if allowed else reject_code},
             )
             put_elapsed = max(0.0, time.monotonic() - put_started)
             if not active():

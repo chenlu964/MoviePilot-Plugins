@@ -1,8 +1,14 @@
 """TG模式下载与官方素材上传；无绘图、字体或旧版分片协议。"""
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 import hashlib
+import importlib
+import inspect
 import ipaddress
+import os
 import re
 import socket
+import threading
+import time
 from io import BytesIO
 from urllib.parse import urlsplit, urljoin, quote
 
@@ -10,6 +16,166 @@ import requests
 from PIL import Image, ImageOps
 
 API_BASE = "https://api.bot.qq.com"
+_DIRECT_LOCAL = threading.local()
+_DIRECT_SESSIONS = []
+_DIRECT_LOCK = threading.Lock()
+_CLEANUP_LOCK = threading.Lock()
+_CLEANUP_EXECUTOR = None
+_CLEANUP_FUTURES = set()
+MAX_CLEANUP_WORKERS = 2
+
+
+def _normalise_proxy_dict(value):
+    if isinstance(value, dict):
+        cleaned = {k: v.strip() for k, v in value.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+        return cleaned or None
+    if isinstance(value, str):
+        host = value.strip()
+        if not host:
+            return None
+        if "://" not in host:
+            host = "http://" + host
+        return {"http": host, "https": host}
+    return None
+
+
+def host_proxies():
+    """下载海外海报时优先读取 MoviePilot/容器 PROXY_HOST；未配置时返回 None 以沿用环境变量代理或透明代理。"""
+    for module_name in ("app.sdk.config", "app.core.config"):
+        try:
+            settings = getattr(importlib.import_module(module_name), "settings", None)
+        except Exception:
+            continue
+        if settings is None:
+            continue
+        proxies = _normalise_proxy_dict(getattr(settings, "PROXY", None))
+        if proxies:
+            return proxies
+        proxies = _normalise_proxy_dict(getattr(settings, "PROXY_HOST", None))
+        if proxies:
+            return proxies
+    return _normalise_proxy_dict(os.environ.get("PROXY_HOST"))
+
+
+def _is_real_requests_fn(name):
+    fn = getattr(requests, name, None)
+    return (inspect.isfunction(fn)
+            and getattr(fn, "__module__", "") == "requests.api"
+            and callable(getattr(requests, "Session", None)))
+
+
+def _direct_session():
+    """国内 QQ / 腾讯云 COS 专用直连长连接池：忽略环境代理、禁止自动重试。"""
+    session = getattr(_DIRECT_LOCAL, "session", None)
+    if session is not None:
+        return session
+    session = requests.Session()
+    session.trust_env = False
+    adapters = getattr(requests, "adapters", None)
+    adapter_cls = getattr(adapters, "HTTPAdapter", None)
+    if callable(adapter_cls) and callable(getattr(session, "mount", None)):
+        adapter = adapter_cls(pool_connections=4, pool_maxsize=4, max_retries=0)
+        session.mount("https://", adapter)
+    with _DIRECT_LOCK:
+        _DIRECT_SESSIONS.append(session)
+        _DIRECT_LOCAL.session = session
+    return session
+
+
+def close_direct_sessions():
+    """插件停用或重初始化时关闭全部直连会话并清理当前线程引用。"""
+    with _DIRECT_LOCK:
+        owned = list(_DIRECT_SESSIONS)
+        _DIRECT_SESSIONS.clear()
+    if hasattr(_DIRECT_LOCAL, "session"):
+        try:
+            delattr(_DIRECT_LOCAL, "session")
+        except Exception:
+            pass
+    for session in owned:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
+def direct_post(api, url, *, body, headers, timeout=30):
+    """QQ 开放平台 POST：真实宿主下走直连长连接跳过环境代理；测试/合同模拟时沿用 api.RequestUtils。"""
+    req_cls = getattr(api, "RequestUtils", None)
+    is_host_req = inspect.isclass(req_cls) and getattr(req_cls, "__module__", "").startswith("app.")
+    if is_host_req and _is_real_requests_fn("post"):
+        return _direct_session().post(url, json=body, headers=headers, timeout=timeout, allow_redirects=False)
+    return req_cls(timeout=timeout).post_res(url, json=body, headers=headers)
+
+
+def direct_put(url, *, data, headers, timeout=(5, 20)):
+    """腾讯云 COS 预签名 PUT：生产走直连长连接跳过环境代理；测试补丁 requests.put 时沿用原调用。"""
+    if _is_real_requests_fn("put"):
+        return _direct_session().put(url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
+    return requests.put(url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
+
+
+def direct_delete(url, *, headers, timeout=30):
+    """QQ 素材释放 DELETE：生产走直连长连接跳过环境代理；测试补丁 requests.delete 时沿用原调用。"""
+    if _is_real_requests_fn("delete"):
+        return _direct_session().delete(url, headers=headers, timeout=timeout, allow_redirects=False)
+    return requests.delete(url, headers=headers, timeout=timeout, allow_redirects=False)
+
+
+def schedule_cleanup(task):
+    """异步执行素材释放，不阻塞搜索结果消息返回。"""
+    global _CLEANUP_EXECUTOR
+    future = None
+    with _CLEANUP_LOCK:
+        if _CLEANUP_EXECUTOR is None:
+            _CLEANUP_EXECUTOR = ThreadPoolExecutor(
+                max_workers=MAX_CLEANUP_WORKERS, thread_name_prefix="qqsearchposter-clean"
+            )
+        try:
+            future = _CLEANUP_EXECUTOR.submit(task)
+        except RuntimeError:
+            future = None
+        if future is not None:
+            _CLEANUP_FUTURES.add(future)
+    if future is not None:
+        def _done(done):
+            with _CLEANUP_LOCK:
+                _CLEANUP_FUTURES.discard(done)
+
+        future.add_done_callback(_done)
+        return True
+    task()
+    return False
+
+
+def wait_cleanup_tasks(timeout=5.0):
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _CLEANUP_LOCK:
+            snapshot = tuple(_CLEANUP_FUTURES)
+        if not snapshot:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        _, not_done = wait_futures(snapshot, timeout=remaining)
+        if not_done:
+            return False
+
+
+def shutdown_cleanup():
+    global _CLEANUP_EXECUTOR
+    with _CLEANUP_LOCK:
+        executor = _CLEANUP_EXECUTOR
+        _CLEANUP_EXECUTOR = None
+        _CLEANUP_FUTURES.clear()
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            executor.shutdown(wait=False)
+        except Exception:
+            pass
 
 
 def public_url(url):
@@ -43,14 +209,19 @@ def response_shape(data):
 
 
 def download_poster(url, max_size=(500, 500)):
+    proxies = host_proxies()
+    get_kwargs = {"stream": True, "timeout": (4, 8), "allow_redirects": False}
+    if proxies:
+        get_kwargs["proxies"] = proxies
     for _ in range(4):
         public_url(url)
-        with requests.get(url, stream=True, timeout=(4, 8), allow_redirects=False) as response:
+        with requests.get(url, **get_kwargs) as response:
             if response.is_redirect:
                 url = urljoin(url, response.headers["Location"])
                 continue
             response.raise_for_status()
-            if int(response.headers.get("Content-Length", 0)) > 3 * 1024 * 1024:
+            raw_length = str(response.headers.get("Content-Length") or "").strip()
+            if raw_length.isdigit() and int(raw_length) > 3 * 1024 * 1024:
                 raise ValueError("poster too large")
             raw = bytearray()
             for block in response.iter_content(32768):
@@ -60,8 +231,9 @@ def download_poster(url, max_size=(500, 500)):
             with Image.open(BytesIO(raw)) as image:
                 if image.width * image.height > 16000000:
                     raise ValueError("poster pixels too large")
-                image.thumbnail(max_size)
-                return ImageOps.exif_transpose(image).convert("RGB")
+                transposed = ImageOps.exif_transpose(image)
+                transposed.thumbnail(max_size)
+                return transposed.convert("RGB")
     raise ValueError("too many redirects")
 
 
@@ -78,7 +250,7 @@ def upload_material(jpeg, post, report, owned):
     report("素材地址校验", "检查HTTPS和公网地址，签名URL不输出")
     public_url(url)
     report("素材PUT", f"开始，JPEG={len(jpeg)}字节，Content-Type=image/jpeg，不携带QQ令牌")
-    with requests.put(url, data=jpeg, headers={"Content-Type": "image/jpeg"}, timeout=(5, 20), allow_redirects=False) as response:
+    with direct_put(url, data=jpeg, headers={"Content-Type": "image/jpeg"}, timeout=(5, 20)) as response:
         report("素材PUT", f"HTTP={response.status_code}，成功={200 <= response.status_code < 300}")
         if not 200 <= response.status_code < 300:
             raise ValueError("material PUT failed")
