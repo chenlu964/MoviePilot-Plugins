@@ -9,12 +9,13 @@ import uuid
 from datetime import datetime
 
 from . import _LOCK, _report
+from .interaction import channel_matches, is_group_chat, uses_scoped_sessions
 from .subscriptions import IDS
 
 
 def note_callback(plugin, command, incoming):
     kind, request_id = command.split(":")[:2]
-    if str(incoming.userid).startswith("group:"):
+    if is_group_chat(incoming.userid, getattr(incoming, "chat_id", None)):
         return
     with _LOCK:
         now = time.monotonic()
@@ -49,15 +50,16 @@ def prepare_patches(plugin):
     if set(inspect.signature(original).parameters) != {"self", "context", "text"}:
         raise RuntimeError("QQ文本会话路由接口不兼容")
     plugin._dialogue_focus = {}
+    scoped = uses_scoped_sessions()
 
     def select_router(self, context, text):
         routes = list(self._session_routes)
         eligible = []
         pending_by_name = {}
         for route in routes:
-            pending = route.get_pending(context.user_id)
+            pending = route.get_pending(context if scoped else context.user_id)
             if route.name == "subscribes" and pending is not None:
-                if (pending.channel != context.channel or pending.source != context.source
+                if (not channel_matches(pending.channel, context.channel) or pending.source != context.source
                         or not subscription_input(pending, text)):
                     continue
             eligible.append(route)
@@ -69,7 +71,7 @@ def prepare_patches(plugin):
         if focus and time.monotonic() - focus["time"] < 600:
             pending = pending_by_name.get(focus["kind"])
             if (pending is not None and pending.request_id == focus["id"]
-                    and pending.channel == context.channel and pending.source == context.source):
+                    and channel_matches(pending.channel, context.channel) and pending.source == context.source):
                 # 新打开的命令会话仍优先于更早的按钮，避免旧操作占用新输入。
                 newer = any(getattr(value, "created_at", None) is not None
                             and value.created_at > focus["wall"] for value in pending_by_name.values())
@@ -88,7 +90,8 @@ def prepare_patches(plugin):
     def routed(self, context, text):
         from app.schemas.types import NotificationChannel
         if (not plugin._enabled or context.channel != NotificationChannel.QQ
-                or str(context.user_id).startswith("group:") or str(text or "").startswith("/")):
+                or is_group_chat(context.user_id, getattr(context, "original_chat_id", None))
+                or str(text or "").startswith("/")):
             return original(self, context, text)
         try:
             target = select_router(self, context, text)

@@ -10,7 +10,10 @@ import uuid
 
 from . import _BUTTONS, _SEND, _report, _button_count, _escape
 
-CALLBACK = re.compile(r"media:[a-zA-Z0-9_-]{1,64}:(?:(?:select|download|download-dir):[0-9]{1,6}|page-prev|page-next)\Z")
+CALLBACK = re.compile(
+    r"media:[a-zA-Z0-9_-]{1,64}:(?:(?:select|download|download-dir):[0-9]{1,6}"
+    r"(?::[0-9a-f]{10})?|page-prev|page-next)\Z"
+)
 SLASH_CALLBACK = re.compile(
     r"(?:subscribes:[a-zA-Z0-9_-]{1,64}:(?:page-prev|page-next|search|delete|refresh|refresh-list|metadata|close)"
     r"|sites:[a-zA-Z0-9_-]{1,64}:(?:page-prev|page-next|cookie|enable|disable|refresh|close)"
@@ -32,6 +35,10 @@ PLUGIN_CALLBACK = re.compile(r"\[PLUGIN\]([a-zA-Z0-9_.-]{1,64})\|([^\x00-\x1f\x7
 def channel_matches(actual, expected):
     """兼容宿主 Enum（NotificationChannel.QQ）与字符串值（\"QQ\"）比较。"""
     return actual == expected or getattr(actual, "value", actual) == getattr(expected, "value", expected)
+
+
+def is_group_chat(userid, chat_id=None):
+    return str(userid).startswith("group:") or str(chat_id).startswith("group:")
 
 
 def without_transfer_buttons(buttons):
@@ -70,7 +77,22 @@ def as_callback(incoming, command):
     return incoming
 
 
-def callback_request(command, userid):
+def uses_scoped_sessions():
+    """识别宿主是否使用按渠道、实例和会话地址隔离的交互存储。"""
+    try:
+        from app.application.messaging.interaction import scoped_interaction
+    except ImportError:
+        return False
+    return callable(scoped_interaction)
+
+
+def session_address(channel, source, chat_id=None):
+    if uses_scoped_sessions():
+        return {"channel": channel, "source": source, "chat_id": chat_id}
+    return {}
+
+
+def callback_request(command, userid, *, channel=None, source=None, chat_id=None):
     """只查询对应宿主会话，不创建会话、不执行动作；不消费其他插件命名空间。"""
     agent = AGENT_CALLBACK.fullmatch(command)
     if agent:
@@ -86,7 +108,7 @@ def callback_request(command, userid):
     kind, request_id, *_ = command.split(":")
     module_name, attribute = MANAGERS[kind]
     manager = getattr(importlib.import_module("app.application.messaging." + module_name), attribute)
-    return manager.get_by_id(request_id, userid)
+    return manager.get_by_id(request_id, userid, **session_address(channel, source, chat_id))
 
 
 def interaction_buttons(buttons):
@@ -126,7 +148,7 @@ def keyboard_mode(keyboard, private, native=False):
     return result
 
 
-def hints(buttons, count=None, userid=None, phase=None):
+def hints(buttons, count=None, userid=None, phase=None, *, source=None):
     entries = media_buttons(buttons)
     if not phase:
         phase = "download-dir" if any(":download-dir:" in b["callback_data"] for b in entries) else (
@@ -134,8 +156,10 @@ def hints(buttons, count=None, userid=None, phase=None):
     page = ""
     if entries and userid is not None:
         try:
-            from app.application.messaging.media import media_interaction_manager
-            request = media_interaction_manager.get_by_id(entries[0]["callback_data"].split(":")[1], userid)
+            from app.schemas.types import NotificationChannel
+            chat_id = str(userid) if is_group_chat(userid) else None
+            request = callback_request(entries[0]["callback_data"], userid,
+                                       channel=NotificationChannel.QQ, source=source, chat_id=chat_id)
             if request:
                 page = f"当前第{request.page + 1}页。\n"
         except Exception:
@@ -146,8 +170,8 @@ def hints(buttons, count=None, userid=None, phase=None):
     return f"{page}操作：点击按钮或回复{select}{choice}{zero}。\np：上一页；n：下一页；q：结束交互。"
 
 
-def add_hints(markdown, buttons, count=None, userid=None, phase=None):
-    return markdown + "\n\n" + _escape(hints(buttons, count, userid, phase)).replace("。 p：", "。\np：")
+def add_hints(markdown, buttons, count=None, userid=None, phase=None, *, source=None):
+    return markdown + "\n\n" + _escape(hints(buttons, count, userid, phase, source=source)).replace("。 p：", "。\np：")
 
 
 def prepare_patches(plugin, client, module):
@@ -252,7 +276,8 @@ def prepare_patches(plugin, client, module):
         request = None
         if not command.startswith("media:"):
             try:
-                request = callback_request(command, incoming.userid)
+                request = callback_request(command, incoming.userid, channel=incoming.channel,
+                                           source=incoming.source, chat_id=getattr(incoming, "chat_id", None))
                 if request is not None and (
                         not channel_matches(request.channel, incoming.channel) or request.source != incoming.source):
                     ctx = {"id": uuid.uuid4().hex[:8], "started": time.monotonic()}
@@ -279,7 +304,10 @@ def prepare_patches(plugin, client, module):
     patches.append((module, "message_parser", parser_original, parser_patched))
 
     # 种子列表和下载目录/其他带媒体按钮的普通消息同样会漏传buttons。
-    for name in ("post_torrents_message", "post_message"):
+    route_names = ["post_torrents_message", "post_message"]
+    if callable(getattr(module, "_post_tracked_notification", None)):
+        route_names.append("_post_tracked_notification")
+    for name in route_names:
         original = getattr(module, name)
         signature = inspect.signature(original)
         if "message" not in signature.parameters or inspect.iscoroutinefunction(original):
@@ -300,35 +328,25 @@ def prepare_patches(plugin, client, module):
             return routed
         patches.append((module, name, original, route_factory(original, signature, name)))
 
-    send_original = client.send_msg
-    send_signature = inspect.signature(send_original)
-    if "kwargs" not in send_signature.parameters:
-        raise RuntimeError("QQ普通发送参数不兼容")
-
-    @functools.wraps(send_original)
-    def send_patched(*args, **kwargs):
-        if not plugin._enabled:
-            return send_original(*args, **kwargs)
-        bound = send_signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        values, inherited = bound.arguments, _BUTTONS.get()
-        native = False
+    def native_ready(owner):
         try:
-            native = plugin._ensure_callback_gateway(values["self"])
+            return plugin._ensure_callback_gateway(owner)
         except Exception as error:
             ctx = {"id": uuid.uuid4().hex[:8], "started": time.monotonic()}
             _report(ctx, "回调兼容", f"exception={type(error).__name__}；网关未就绪，暂保留原指令按钮")
-        if _SEND.get() is not None:
-            _SEND.get()["native_callback"] = native
-        extras = dict(values["kwargs"])
+            return False
+
+    def prepare_message(values, extras, inherited, native):
         if "buttons" not in extras and inherited:
             extras["buttons"] = inherited["buttons"]
         extras["buttons"] = without_transfer_buttons(extras.get("buttons"))
         values["text"] = without_transfer_links(values.get("text"))
         if extras.get("formatted_texts"):
             extras["formatted_texts"] = [without_transfer_links(part) for part in extras["formatted_texts"]]
-        values["kwargs"] = extras
-        if _SEND.get() is None and not extras.get("formatted_texts") and not interaction_buttons(extras.get("buttons")):
+        if _SEND.get() is not None:
+            return None
+        buttons = interaction_buttons(extras.get("buttons"))
+        if not extras.get("formatted_texts") and not buttons:
             from .tgstyle import _DOWNLOADING_TITLE, render_downloading
             if _DOWNLOADING_TITLE.fullmatch(str(values.get("title") or "").strip()):
                 live_tasks = None
@@ -342,10 +360,9 @@ def prepare_patches(plugin, client, module):
                 if downloading:
                     values["title"], rendered_chunks = downloading
                     extras["formatted_texts"] = rendered_chunks
-                    values["kwargs"] = extras
-        if _SEND.get() is not None or not interaction_buttons(extras.get("buttons")):
-            return send_original(*bound.args, **bound.kwargs)
-        transfer = next((match for button in interaction_buttons(extras["buttons"])
+        if not buttons:
+            return None
+        transfer = next((match for button in buttons
                          if (match := TRANSFER_CALLBACK.fullmatch(button["callback_data"]))), None)
         if transfer:
             command = f"/redo {transfer[2]}"
@@ -358,10 +375,11 @@ def prepare_patches(plugin, client, module):
             values["text"] = text
         # 下载目录等原生文本保留宿主格式，只补提示和键盘；普通无交互通知不接管。
         is_private = not str(values.get("userid") or "").startswith("group:")
-        slash_buttons = [button for button in interaction_buttons(extras["buttons"])
+        slash_buttons = [button for button in buttons
                          if SLASH_CALLBACK.fullmatch(str(button.get("callback_data", "")))]
         if media_buttons(extras["buttons"]):
-            footer = hints(extras["buttons"], userid=values.get("userid"))
+            footer = hints(extras["buttons"], userid=values.get("userid"),
+                           source=getattr(values["self"], "_config_name", None))
             values["text"] = str(values.get("text") or "") + "\n\n" + footer
             if extras.get("formatted_texts"):
                 chunks = list(extras["formatted_texts"])
@@ -395,6 +413,28 @@ def prepare_patches(plugin, client, module):
                 "without_cover": set(),
                 "plain_results": {},
             }
+        return ctx
+
+    send_original = client.send_msg
+    send_signature = inspect.signature(send_original)
+    if "kwargs" not in send_signature.parameters:
+        raise RuntimeError("QQ普通发送参数不兼容")
+
+    @functools.wraps(send_original)
+    def send_patched(*args, **kwargs):
+        if not plugin._enabled:
+            return send_original(*args, **kwargs)
+        bound = send_signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values, inherited = bound.arguments, _BUTTONS.get()
+        native = native_ready(values["self"])
+        if _SEND.get() is not None:
+            _SEND.get()["native_callback"] = native
+        extras = dict(values["kwargs"])
+        ctx = prepare_message(values, extras, inherited, native)
+        values["kwargs"] = extras
+        if ctx is None:
+            return send_original(*bound.args, **bound.kwargs)
         token = _SEND.set(ctx)
         try:
             _report(ctx, "交互提示", f"普通交互消息补充提示，按钮数={_button_count(extras['buttons'])}")
@@ -402,6 +442,48 @@ def prepare_patches(plugin, client, module):
         finally:
             _SEND.reset(token)
     patches.append((client, "send_msg", send_original, send_patched))
+
+    tracked_original = getattr(client, "send_tracked_message", None)
+    if callable(tracked_original):
+        tracked_signature = inspect.signature(tracked_original)
+        if set(tracked_signature.parameters) != {
+                "self", "title", "text", "image", "link", "userid", "formatted_texts",
+                "receipt", "part_sender", "plan"}:
+            raise RuntimeError("QQ通知投递接口不兼容")
+
+        @functools.wraps(tracked_original)
+        def tracked_patched(*args, **kwargs):
+            inherited = _BUTTONS.get()
+            if not plugin._enabled or inherited is None or _SEND.get() is not None:
+                return tracked_original(*args, **kwargs)
+            bound = tracked_signature.bind(*args, **kwargs)
+            values = bound.arguments
+            extras = {"formatted_texts": values["formatted_texts"]}
+            native = native_ready(values["self"]) if interaction_buttons(inherited["buttons"]) else False
+            ctx = prepare_message(values, extras, inherited, native)
+            values["formatted_texts"] = extras["formatted_texts"]
+            if ctx is None:
+                return tracked_original(*bound.args, **bound.kwargs)
+
+            ctx["tracked"] = True
+            part_sender, plan = values["part_sender"], values["plan"]
+            # 宿主用分段签名恢复已提交结果，同一正文带不同键盘时也应区分。
+            keyboard_signature = json.dumps(ctx["keyboard"], ensure_ascii=False, sort_keys=True)
+
+            def plan_with_keyboard(parts):
+                return plan(tuple((target, index, signature + "\n" + keyboard_signature)
+                                  for target, index, signature in parts))
+
+            def send_with_keyboard(target, index, signature, should_submit, submit):
+                return part_sender(target, index, signature + "\n" + keyboard_signature, should_submit, submit)
+
+            values.update(plan=plan_with_keyboard, part_sender=send_with_keyboard)
+            token = _SEND.set(ctx)
+            try:
+                return tracked_original(*bound.args, **bound.kwargs)
+            finally:
+                _SEND.reset(token)
+        patches.append((client, "send_tracked_message", tracked_original, tracked_patched))
 
     torrent_original = client.send_torrents_msg
     torrent_signature = inspect.signature(torrent_original)
@@ -427,7 +509,8 @@ def prepare_patches(plugin, client, module):
             from .tgstyle import prepare_torrents
             plain, markdown, banner = prepare_torrents(values["torrents"], values["title"] or "资源列表", values["link"],
                                                       lambda stage, text: _report(ctx, stage, text))
-            markdown = add_hints(markdown, extras.get("buttons"), len(values["torrents"]), values["userid"], "torrent")
+            markdown = add_hints(markdown, extras.get("buttons"), len(values["torrents"]), values["userid"],
+                                 "torrent", source=getattr(values["self"], "_config_name", None))
             ctx.update(markdown=markdown, banner=banner, keyboard=client._build_keyboard(extras.get("buttons")))
         except Exception as error:
             _report(ctx, "种子排版回退", f"exception={type(error).__name__}，调用宿主列表并保留按钮")
