@@ -5,12 +5,15 @@ import time
 from datetime import datetime
 
 from . import _LOCK, _escape
+from .interaction import MANAGERS, channel_matches, is_group_chat, session_address
 
 IDS = re.compile(r"[1-9][0-9]{0,9}(?:[\s,，]+[1-9][0-9]{0,9})*\Z")
 ROW = re.compile(r"([1-9][0-9]*)\.\s+(.+)\Z")
 
 
 def clear_focus(plugin, incoming):
+    if is_group_chat(incoming.userid, getattr(incoming, "chat_id", None)):
+        return
     with _LOCK:
         getattr(plugin, "_subscription_focus", {}).pop((incoming.source, str(incoming.userid)), None)
 
@@ -22,7 +25,8 @@ def remember_focus(plugin, command, incoming, request):
         return
     _, request_id, action = command.split(":")
     clear_focus(plugin, incoming)
-    if action not in ("search", "delete") or request is None or str(incoming.userid).startswith("group:"):
+    if (action not in ("search", "delete") or request is None
+            or is_group_chat(incoming.userid, getattr(incoming, "chat_id", None))):
         return
     with _LOCK:
         now = time.monotonic()
@@ -41,7 +45,7 @@ def reply_command(plugin, incoming):
     if text.startswith("/") or text.lower() in {"取消", "返回", "退出", "关闭", "cancel", "back", "q", "quit", "exit"}:
         clear_focus(plugin, incoming)
         return None
-    if str(incoming.userid).startswith("group:"):
+    if is_group_chat(incoming.userid, getattr(incoming, "chat_id", None)):
         return None
     key = (incoming.source, str(incoming.userid))
     with _LOCK:
@@ -49,17 +53,18 @@ def reply_command(plugin, incoming):
     if not entry:
         return None
     manager = getattr(importlib.import_module("app.application.messaging.subscribe"), "subscribe_interaction_manager")
-    request = manager.get_by_id(entry["id"], incoming.userid)
+    address = session_address(incoming.channel, incoming.source, getattr(incoming, "chat_id", None))
+    request = manager.get_by_id(entry["id"], incoming.userid, **address)
     if (time.monotonic() - entry["time"] >= 600 or request is None
-            or request.channel != incoming.channel or request.source != incoming.source
+            or not channel_matches(request.channel, incoming.channel) or request.source != incoming.source
             or getattr(request, "awaiting_input", None) != entry["action"]):
         clear_focus(plugin, incoming)
         return None
     # 新打开的其他会话优先，不拿旧“删除”意图消费新影片选择。
-    for module_name, attribute in (("media", "media_interaction_manager"), ("site", "site_interaction_manager"),
-                                    ("skill", "skill_interaction_manager"), ("update", "update_interaction_manager")):
+    for kind in ("media", "sites", "skills", "update"):
+        module_name, attribute = MANAGERS[kind]
         manager = getattr(importlib.import_module("app.application.messaging." + module_name), attribute)
-        pending = manager.get_by_user(incoming.userid)
+        pending = manager.get_by_user(incoming.userid, **address)
         created = getattr(pending, "created_at", None)
         if pending is not None and (created is None or created > entry["wall"]):
             clear_focus(plugin, incoming)

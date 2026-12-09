@@ -143,6 +143,22 @@ def _send_transfer_notice(request, path, body, notice, report):
     return result
 
 
+def _apply_keyboard(body, path, context):
+    from .interaction import keyboard_mode
+
+    keyboard = body.get("keyboard")
+    if not keyboard and context.get("keyboard"):
+        keyboard = {"content": context["keyboard"]}
+        _report(context, "按钮-补充", "宿主请求未带键盘，使用本次原buttons构造结果补充，不改指令")
+    if keyboard:
+        keyboard = keyboard_mode(keyboard, "/users/" in path, context.get("native_callback", False))
+        body["keyboard"] = keyboard
+        content = keyboard.get("content", keyboard)
+        native_count = sum(button.get("action", {}).get("type") == 1
+                           for row in content.get("rows", []) for button in row.get("buttons", []))
+        _report(context, "按钮-交互方式", f"原生回调按钮数={native_count}")
+
+
 def _send_native(api, values, context):
     from .network import upload_material, cleanup_material, error_reason, schedule_cleanup
     context["pending"] = False
@@ -172,15 +188,7 @@ def _send_native(api, values, context):
         if image_in_message:
             body["markdown"]["force_verify_image_resource"] = True
         report("按钮-宿主请求", f"宿主键盘按钮数={_keyboard_count(body.get('keyboard'))}")
-        if not body.get("keyboard") and context.get("keyboard"):
-            body["keyboard"] = {"content": context["keyboard"]}
-            report("按钮-补充", "宿主请求未带键盘，使用本次原buttons构造结果补充，不改指令")
-        if body.get("keyboard"):
-            from .interaction import keyboard_mode
-            private = "/users/" in values["path"]
-            native = context.get("native_callback", False)
-            body["keyboard"] = keyboard_mode(body["keyboard"], private, native)
-            report("按钮-交互方式", "私聊原生回调type=1，不发送聊天指令" if private and native else "原指令按钮；网关未就绪或非私聊时保留兼容操作")
+        _apply_keyboard(body, values["path"], context)
         report("TG消息", f"msg_type=2，横幅={image_in_message}，源图w500/JPEG85，最终按钮数={_keyboard_count(body.get('keyboard'))}")
         try:
             notice = context.get("transfer_notice")
@@ -217,7 +225,7 @@ class QQSearchPoster(_PluginBase):
     plugin_name = "QQ搜索海报增强"
     plugin_desc = "类tg式qq交互增强"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.0.3"
+    plugin_version = "3.0.4"
     plugin_author = "chenlu964"
     author_url = "https://github.com/chenlu964"
     plugin_config_prefix = "qqsearchposter_"
@@ -272,6 +280,28 @@ class QQSearchPoster(_PluginBase):
                 values = bound.arguments
                 if (str(values["method"]).upper() == "POST" and re.fullmatch(r"/v2/(users|groups)/[^/]+/messages", values["path"])
                         and isinstance(values["body"], dict) and isinstance(values["body"].get("markdown"), dict)):
+                    if ctx.get("tracked"):
+                        body = values["body"] = dict(values["body"])
+                        path = values["path"]
+                        _apply_keyboard(body, path, ctx)
+                        notice = ctx.get("transfer_notice")
+                        if not notice or not notice["cover"]:
+                            return api_original(*bound.args, **bound.kwargs)
+                        # 新宿主负责识别 Markdown 拒收、补发纯文本和记录投递回执。
+                        markdown = body["markdown"]
+                        without_cover = notice["cover"].sub("", markdown["content"]).strip()
+                        if path in notice["without_cover"]:
+                            body["markdown"] = dict(markdown, content=without_cover)
+                        try:
+                            return api_original(*bound.args, **bound.kwargs)
+                        except api.QQRequestRejected as error:
+                            if (error.code != "40034141" or markdown["content"] == without_cover
+                                    or path in notice["without_cover"]):
+                                raise
+                            _report(ctx, "入库通知封面回退", "QQ拒收封面，改发无图通知并保留操作按钮")
+                            notice["without_cover"].add(path)
+                            body["markdown"] = dict(markdown, content=without_cover)
+                            return api_original(*bound.args, **bound.kwargs)
                     return _send_native(api, values, ctx)
                 return api_original(*args, **kwargs)
 
@@ -304,7 +334,8 @@ class QQSearchPoster(_PluginBase):
                     plain, markdown, banner = prepare(medias, values["title"] or "媒体列表", values["link"],
                                                        lambda stage, text: _report(ctx, stage, text))
                     from .interaction import add_hints
-                    markdown = add_hints(markdown, extras.get("buttons"), len(medias), values["userid"], "media")
+                    markdown = add_hints(markdown, extras.get("buttons"), len(medias), values["userid"],
+                                         "media", source=getattr(values["self"], "_config_name", None))
                     ctx.update(markdown=markdown, banner=banner, keyboard=client._build_keyboard(extras.get("buttons")))
                 except Exception as error:
                     from .network import error_reason
@@ -326,7 +357,7 @@ class QQSearchPoster(_PluginBase):
             patches = [(client, "send_medias_msg", media_original, media_patched),
                        (module, "post_medias_message", route_original, route_patched),
                        (api, "_api_request", api_original, api_patched)]
-            from .interaction import prepare_patches
+            from .interaction import prepare_patches, uses_scoped_sessions
             patches.extend(prepare_patches(self, client, module))
             from .routing import prepare_patches as prepare_routing_patches
             patches.extend(prepare_routing_patches(self))
@@ -341,8 +372,13 @@ class QQSearchPoster(_PluginBase):
                 for obj, name, original, patched in patches:
                     setattr(patched, _OWNER, self)
                     setattr(obj, name, patched)
-            self._status = "已启用 v3.0.3"
-            logger.info(f"[QQ搜索海报] {self._status}")
+            self._status = f"已启用 v{self.plugin_version}"
+            try:
+                from version import APP_VERSION
+            except ImportError:
+                APP_VERSION = "未知"
+            session_mode = "按渠道和会话地址" if uses_scoped_sessions() else "按用户"
+            logger.info(f"[QQ搜索海报] {self._status}，MoviePilot={APP_VERSION}，交互会话={session_mode}")
         except Exception as error:
             self.stop_service()
             self._status = f"未生效：{type(error).__name__}：{error}"

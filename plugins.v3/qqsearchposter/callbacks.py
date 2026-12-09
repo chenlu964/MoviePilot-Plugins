@@ -214,7 +214,8 @@ def prepare_gateway_patches(plugin, client):
             else:
                 from app.schemas.types import NotificationChannel
                 try:
-                    request = callback_request(command, user)
+                    request = callback_request(command, user, channel=NotificationChannel.QQ,
+                                               source=owner._config_name)
                 except (ImportError, AttributeError):
                     request = None
                 if request is None:
@@ -267,7 +268,8 @@ def prepare_gateway_patches(plugin, client):
             forward({"type": "C2C_MESSAGE_CREATE", "content": command,
                      "author": {"user_openid": user}, "id": "qq-native-interaction:" + event_id})
             if command.startswith("subscribes:"):
-                current = callback_request(command, user)
+                current = callback_request(command, user, channel=NotificationChannel.QQ,
+                                           source=owner._config_name)
                 phase = getattr(current, "awaiting_input", None)
                 phase = phase if phase in ("search", "delete", None) else "unknown"
                 _report(ctx, "订阅回调状态", f"宿主等待输入={phase}；为空不等于操作已执行，后续输入仍需校验")
