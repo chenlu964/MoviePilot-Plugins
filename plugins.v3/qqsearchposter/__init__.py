@@ -225,7 +225,7 @@ class QQSearchPoster(_PluginBase):
     plugin_name = "QQ搜索海报增强"
     plugin_desc = "类tg式qq交互增强"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.0.4"
+    plugin_version = "3.0.5"
     plugin_author = "chenlu964"
     author_url = "https://github.com/chenlu964"
     plugin_config_prefix = "qqsearchposter_"

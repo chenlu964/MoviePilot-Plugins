@@ -8,6 +8,11 @@ from .network import download_poster, error_reason
 
 _DOWNLOADING_TITLE = re.compile(r"共\s*\d+\s*个任务正在下载[：:]?\Z")
 _DOWNLOADING_ROW = re.compile(r"^(\d+)\.\s+(.+?)\s+(\d+(?:\.\d+)?\s*[BKMGTPE]i?B?)\s+(\d+(?:\.\d+)?)%$", re.IGNORECASE)
+_DOWNLOADING_SEASON = re.compile(r"S[0-9]{1,4}(?:-S[0-9]{1,4})?", re.IGNORECASE)
+_DOWNLOADING_TORRENT_EPISODE = re.compile(
+    r"(?<![a-z0-9])(S[0-9]{1,4})[ ._-]*(E[0-9]{1,4}(?:-E[0-9]{1,4})?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 _SITE_ROW = re.compile(r"^([1-9][0-9]*)\.\s+(.+?)\s*\|\s*(.+)$")
 _INLINE_CMD_TOKEN = re.compile(r"`([^`\r\n]{1,120})`")
 _INLINE_CMD_HINT = re.compile(r"(?:可输入[：:]|输入\s*`[^`\r\n]+`)")
@@ -82,6 +87,17 @@ def _format_speed(raw):
     return text + "/s"
 
 
+def _format_download_number(value, prefix):
+    if value is None:
+        return ""
+    text = "、".join(map(str, value)) if isinstance(value, list) else str(value)
+    text = re.sub(r"\s+", "", text.upper())
+    number = rf"{prefix}?([0-9]{{1,4}})"
+    if not re.fullmatch(rf"{number}(?:[-,、]{number})*", text):
+        return ""
+    return re.sub(number, lambda match: f"{prefix}{int(match[1]):02d}", text).replace(",", "、")
+
+
 def _task_display_name(task):
     media = getattr(task, "media", None)
     media_title = str(getattr(media, "title", None) or "").strip() if media is not None else ""
@@ -90,7 +106,22 @@ def _task_display_name(task):
     if year and f"({year})" not in base_name and year not in base_name:
         base_name = f"{base_name} ({year})"
     se = str(getattr(task, "season_episode", None) or "").strip()
-    if se and se not in base_name:
+    if not se or _DOWNLOADING_SEASON.fullmatch(se):
+        episode = _format_download_number(getattr(media, "episode", None), "E")
+        season = _format_download_number(getattr(media, "season", None), "S") or se
+        torrent_episode = _DOWNLOADING_TORRENT_EPISODE.search(str(getattr(task, "title", None) or ""))
+        if torrent_episode:
+            torrent_season = _format_download_number(torrent_episode[1], "S")
+            if episode:
+                season = season or torrent_season
+            else:
+                season = torrent_season
+                episode = _format_download_number(torrent_episode[2], "E")
+        if episode:
+            if season and base_name.upper().endswith(f" {season}"):
+                return f"{base_name} {episode}"
+            se = " ".join(filter(None, (season, episode)))
+    if se and se.upper().replace(" ", "") not in base_name.upper().replace(" ", ""):
         base_name = f"{base_name} {se}"
     return base_name
 
