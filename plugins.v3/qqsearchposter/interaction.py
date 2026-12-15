@@ -17,8 +17,8 @@ CALLBACK = re.compile(
 SLASH_CALLBACK = re.compile(
     r"(?:subscribes:[a-zA-Z0-9_-]{1,64}:(?:page-prev|page-next|search|delete|refresh|refresh-list|metadata|close)"
     r"|sites:[a-zA-Z0-9_-]{1,64}:(?:page-prev|page-next|cookie|enable|disable|refresh|close)"
-    r"|skills:[a-zA-Z0-9_-]{1,64}:(?:(?:install|remove):[1-9][0-9]{0,5}(?::[a-zA-Z0-9_-]{1,64})?|source-remove:[1-9][0-9]{0,5}|root|installed|market|sources|search|source-add|clear-search|refresh|page-next|page-prev|close)"
-    r"|update:[a-zA-Z0-9_-]{1,64}:(?:close|refresh|download|install))\Z")
+    r"|skills:[a-zA-Z0-9_-]{1,64}:(?:(?:install|remove|source-remove):[1-9][0-9]{0,5}(?::[a-zA-Z0-9_-]{1,64})?|root|installed|market|sources|search|source-add|clear-search|refresh|page-next|page-prev|close)"
+    r"|update:[a-zA-Z0-9_-]{1,64}:(?:close|refresh|(?:download|install)(?::[0-9a-f]{10})?))\Z")
 MANAGERS = {"media": ("media", "media_interaction_manager"),
             "subscribes": ("subscribe", "subscribe_interaction_manager"),
             "sites": ("site", "site_interaction_manager"),
@@ -90,6 +90,29 @@ def session_address(channel, source, chat_id=None):
     if uses_scoped_sessions():
         return {"channel": channel, "source": source, "chat_id": chat_id}
     return {}
+
+
+def agent_address_matches(request, userid, channel, source, chat_id=None):
+    """3.3.1+ 校验 Agent 交互冻结地址 InteractionKey；旧版无 address 字段时放行。"""
+    address = getattr(request, "address", None)
+    if address is None:
+        return True
+    try:
+        key_fn = getattr(importlib.import_module("app.application.messaging.interaction"), "interaction_key", None)
+        if callable(key_fn):
+            return address == key_fn(userid, channel, source, chat_id)
+    except Exception:
+        pass
+    return True
+
+
+def _is_notification_preflight_active():
+    """检测 3.3.1+ 通知预检（preflight）阶段；该阶段只冻结投递计划，不触碰网关或实时查询。"""
+    try:
+        fn = getattr(importlib.import_module("app.application.messaging.delivery"), "notification_preflight_active", None)
+        return bool(fn()) if callable(fn) else False
+    except Exception:
+        return False
 
 
 def callback_request(command, userid, *, channel=None, source=None, chat_id=None):
@@ -223,9 +246,11 @@ def prepare_patches(plugin, client, module):
         agent = AGENT_CALLBACK.fullmatch(raw)
         if agent:
             try:
+                chat_id = getattr(incoming, "chat_id", None)
                 request = callback_request(raw, incoming.userid)
                 if request is not None and (
-                        not channel_matches(request.channel, incoming.channel) or request.source != incoming.source):
+                        not channel_matches(request.channel, incoming.channel) or request.source != incoming.source
+                        or not agent_address_matches(request, incoming.userid, incoming.channel, incoming.source, chat_id)):
                     ctx = {"id": uuid.uuid4().hex[:8], "started": time.monotonic()}
                     _report(ctx, "交互归属拒绝", "智能助手选择不属于当前渠道/来源；不转交，不修改会话")
                     return None
@@ -336,7 +361,7 @@ def prepare_patches(plugin, client, module):
             _report(ctx, "回调兼容", f"exception={type(error).__name__}；网关未就绪，暂保留原指令按钮")
             return False
 
-    def prepare_message(values, extras, inherited, native):
+    def prepare_message(values, extras, inherited, native, *, preflight=False):
         if "buttons" not in extras and inherited:
             extras["buttons"] = inherited["buttons"]
         extras["buttons"] = without_transfer_buttons(extras.get("buttons"))
@@ -346,7 +371,7 @@ def prepare_patches(plugin, client, module):
         if _SEND.get() is not None:
             return None
         buttons = interaction_buttons(extras.get("buttons"))
-        if not extras.get("formatted_texts") and not buttons:
+        if not preflight and not extras.get("formatted_texts") and not buttons:
             from .tgstyle import _DOWNLOADING_TITLE, render_downloading
             if _DOWNLOADING_TITLE.fullmatch(str(values.get("title") or "").strip()):
                 live_tasks = None
@@ -459,8 +484,10 @@ def prepare_patches(plugin, client, module):
             bound = tracked_signature.bind(*args, **kwargs)
             values = bound.arguments
             extras = {"formatted_texts": values["formatted_texts"]}
-            native = native_ready(values["self"]) if interaction_buttons(inherited["buttons"]) else False
-            ctx = prepare_message(values, extras, inherited, native)
+            preflight = _is_notification_preflight_active()
+            native = (native_ready(values["self"])
+                      if (not preflight and interaction_buttons(inherited["buttons"])) else False)
+            ctx = prepare_message(values, extras, inherited, native, preflight=preflight)
             values["formatted_texts"] = extras["formatted_texts"]
             if ctx is None:
                 return tracked_original(*bound.args, **bound.kwargs)
@@ -478,6 +505,8 @@ def prepare_patches(plugin, client, module):
                 return part_sender(target, index, signature + "\n" + keyboard_signature, should_submit, submit)
 
             values.update(plan=plan_with_keyboard, part_sender=send_with_keyboard)
+            if preflight:
+                return tracked_original(*bound.args, **bound.kwargs)
             token = _SEND.set(ctx)
             try:
                 return tracked_original(*bound.args, **bound.kwargs)

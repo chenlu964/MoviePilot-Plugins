@@ -201,6 +201,7 @@ def prepare_gateway_patches(plugin, client):
                 _report(ctx, "原生回调", f"私聊插件按钮={plugin_cb[1]}，机器人校验={allowed}")
             elif agent:
                 from app.schemas.types import NotificationChannel
+                addr_ok = getattr(_interaction, "agent_address_matches", lambda *_args, **_kwargs: True)
                 try:
                     request = callback_request(command, user)
                 except (ImportError, AttributeError):
@@ -209,7 +210,8 @@ def prepare_gateway_patches(plugin, client):
                     allowed, reject_code = False, 1
                 else:
                     allowed = (match_channel(request.channel, NotificationChannel.QQ)
-                               and request.source == owner._config_name)
+                               and request.source == owner._config_name
+                               and addr_ok(request, user, NotificationChannel.QQ, owner._config_name))
                 _report(ctx, "原生回调", f"私聊智能助手选择已收到，会话归属/通道/来源校验={bool(allowed)}；不发送聊天指令")
             else:
                 from app.schemas.types import NotificationChannel
