@@ -3,7 +3,7 @@
     "name": "QQ搜索海报增强",
     "description": "类tg式qq交互增强",
     "labels": "消息通知,QQ,搜索",
-    "version": "3.0.6",
+    "version": "3.1.0",
     "release": true,
     "icon": "Moviepilot_A.png",
     "author": "chenlu964",
@@ -12,6 +12,7 @@
     "v3": true,
     "system_version": ">=3.1.8,<4.0.0",
     "history": {
+      "v3.1.0": "适配新版QQ网关",
       "v3.0.6": "优化新版消息渠道回调与通知兼容",
       "v3.0.5": "优化正在下载显示",
       "v3.0.4": "支持新版消息渠道管理",
