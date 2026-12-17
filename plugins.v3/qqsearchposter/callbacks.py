@@ -8,10 +8,10 @@ import json
 import re
 import threading
 import time
-import types
 import uuid
 import weakref
 
+from .compatibility import GatewayMismatch, gateway_adapter, host_version
 from . import _LOCK, _OWNER, _report
 from . import interaction as _interaction
 from .interaction import callback, callback_request
@@ -44,22 +44,20 @@ def _event_delay_seconds(event):
 
 
 def prepare_gateway_patches(plugin, client):
-    gateway = importlib.import_module("app.modules.qqbot.gateway")
+    try:
+        gateway = importlib.import_module("app.modules.qqbot.gateway")
+    except ModuleNotFoundError as exc:
+        if exc.name != "app.modules.qqbot.gateway":
+            raise
+        raise GatewayMismatch("缺少 QQ 网关模块") from exc
     api = importlib.import_module("app.modules.qqbot.api")
     if not callable(getattr(api, "get_access_token", None)):
-        raise RuntimeError("QQ访问凭证接口不兼容")
-    run = gateway.run_gateway
-    if set(inspect.signature(run).parameters) != {
-            "app_id", "app_secret", "config_name", "get_token_fn", "get_gateway_url_fn",
-            "on_message_fn", "stop_event", "ws_holder"}:
-        raise RuntimeError("QQ网关接口不兼容")
-    handlers = [code for code in run.__code__.co_consts
-                if isinstance(code, types.CodeType) and code.co_name == "on_ws_message"]
-    if not handlers or "on_message_fn" not in handlers[0].co_freevars:
-        raise RuntimeError("QQ网关回调上下文不兼容")
-    original_ws, original_intent = gateway.websocket, gateway.INTENT_GROUP_AND_C2C
+        raise GatewayMismatch("缺少 get_access_token")
+    plugin._gateway_mode = gateway_adapter(getattr(gateway, "run_gateway", None), host_version())
+    original_ws = getattr(gateway, "websocket", None)
+    original_intent = getattr(gateway, "INTENT_GROUP_AND_C2C", None)
     if not callable(getattr(original_ws, "WebSocketApp", None)) or not isinstance(original_intent, int):
-        raise RuntimeError("QQ网关工厂不兼容")
+        raise GatewayMismatch("WebSocketApp 或 INTENT_GROUP_AND_C2C 不兼容")
     plugin._gateway_bindings = []
     plugin._callback_seen = {}
     plugin._callback_lock = threading.Lock()

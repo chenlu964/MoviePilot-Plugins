@@ -9,7 +9,8 @@ import uuid
 from datetime import datetime
 
 from . import _LOCK, _report
-from .interaction import channel_matches, is_group_chat, uses_scoped_sessions
+from .interaction import channel_matches, is_group_chat
+from .compatibility import session_adapter
 from .subscriptions import IDS
 
 
@@ -50,14 +51,14 @@ def prepare_patches(plugin):
     if set(inspect.signature(original).parameters) != {"self", "context", "text"}:
         raise RuntimeError("QQ文本会话路由接口不兼容")
     plugin._dialogue_focus = {}
-    scoped = uses_scoped_sessions()
+    route_key = session_adapter().route_key
 
     def select_router(self, context, text):
         routes = list(self._session_routes)
         eligible = []
         pending_by_name = {}
         for route in routes:
-            pending = route.get_pending(context if scoped else context.user_id)
+            pending = route.get_pending(route_key(context))
             if route.name == "subscribes" and pending is not None:
                 if (not channel_matches(pending.channel, context.channel) or pending.source != context.source
                         or not subscription_input(pending, text)):

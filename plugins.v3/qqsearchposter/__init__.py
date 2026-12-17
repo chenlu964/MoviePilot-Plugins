@@ -225,7 +225,7 @@ class QQSearchPoster(_PluginBase):
     plugin_name = "QQ搜索海报增强"
     plugin_desc = "类tg式qq交互增强"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.0.6"
+    plugin_version = "3.1.0"
     plugin_author = "chenlu964"
     author_url = "https://github.com/chenlu964"
     plugin_config_prefix = "qqsearchposter_"
@@ -357,12 +357,18 @@ class QQSearchPoster(_PluginBase):
             patches = [(client, "send_medias_msg", media_original, media_patched),
                        (module, "post_medias_message", route_original, route_patched),
                        (api, "_api_request", api_original, api_patched)]
-            from .interaction import prepare_patches, uses_scoped_sessions
+            from .interaction import prepare_patches
+            from .compatibility import GatewayMismatch, host_version, session_adapter
             patches.extend(prepare_patches(self, client, module))
             from .routing import prepare_patches as prepare_routing_patches
             patches.extend(prepare_routing_patches(self))
             from .callbacks import prepare_gateway_patches
-            patches.extend(prepare_gateway_patches(self, client))
+            try:
+                patches.extend(prepare_gateway_patches(self, client))
+            except GatewayMismatch as error:
+                self._ensure_callback_gateway = lambda owner: False
+                self._gateway_mode = "回退到宿主指令按钮"
+                logger.warning(f"[QQ搜索海报] MoviePilot={host_version()}，QQ网关接口不兼容：{error}，原生按钮回调未启用")
             if any(getattr(original, _OWNER, None) for obj, name, original, patched in patches):
                 raise RuntimeError("交互接口已被另一实例接管")
             with _LOCK:
@@ -373,12 +379,9 @@ class QQSearchPoster(_PluginBase):
                     setattr(patched, _OWNER, self)
                     setattr(obj, name, patched)
             self._status = f"已启用 v{self.plugin_version}"
-            try:
-                from version import APP_VERSION
-            except ImportError:
-                APP_VERSION = "未知"
-            session_mode = "按渠道和会话地址" if uses_scoped_sessions() else "按用户"
-            logger.info(f"[QQ搜索海报] {self._status}，MoviePilot={APP_VERSION}，交互会话={session_mode}")
+            logger.info(f"[QQ搜索海报] {self._status}，MoviePilot={host_version()}，"
+                        f"交互会话={session_adapter().LABEL}，网关适配={self._gateway_mode}，"
+                        f"原生回调接入={'已启用' if self._callback_generation else '未启用'}")
         except Exception as error:
             self.stop_service()
             self._status = f"未生效：{type(error).__name__}：{error}"

@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 
+from .compatibility import session_adapter
 from . import _BUTTONS, _SEND, _report, _button_count, _escape
 
 CALLBACK = re.compile(
@@ -77,19 +78,8 @@ def as_callback(incoming, command):
     return incoming
 
 
-def uses_scoped_sessions():
-    """识别宿主是否使用按渠道、实例和会话地址隔离的交互存储。"""
-    try:
-        from app.application.messaging.interaction import scoped_interaction
-    except ImportError:
-        return False
-    return callable(scoped_interaction)
-
-
 def session_address(channel, source, chat_id=None):
-    if uses_scoped_sessions():
-        return {"channel": channel, "source": source, "chat_id": chat_id}
-    return {}
+    return session_adapter().address(channel, source, chat_id)
 
 
 def agent_address_matches(request, userid, channel, source, chat_id=None):
