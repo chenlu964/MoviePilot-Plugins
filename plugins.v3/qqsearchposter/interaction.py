@@ -334,6 +334,8 @@ def prepare_patches(plugin, client, module):
                     return original(*args, **kwargs)
                 message = signature.bind(*args, **kwargs).arguments["message"]
                 ctx = {"id": uuid.uuid4().hex[:8], "started": time.monotonic(), "buttons": getattr(message, "buttons", None)}
+                if name in ("post_message", "_post_tracked_notification"):
+                    ctx["notice"] = message
                 _report(ctx, "按钮-上层消息", f"通道={name}，message.buttons数量={_button_count(ctx['buttons'])}")
                 token = _BUTTONS.set(ctx)
                 try:
@@ -361,6 +363,31 @@ def prepare_patches(plugin, client, module):
         if _SEND.get() is not None:
             return None
         buttons = interaction_buttons(extras.get("buttons"))
+        notice = inherited.get("notice") if inherited else None
+        # 只处理当前 QQ 投递的正文，不写回多渠道共用的 Message。
+        specialized = any(not PLUGIN_CALLBACK.fullmatch(str(b.get("callback_data", ""))) for b in buttons)
+        if notice is not None and not specialized and not extras.get("formatted_text"):
+            from .tgstyle import _DOWNLOADING_TITLE
+            if not _DOWNLOADING_TITLE.fullmatch(str(values.get("title") or "").strip()):
+                try:
+                    from .richtext import render_notice
+                    rendered = render_notice(notice, values.get("title"), values.get("text"))
+                    if rendered:
+                        mode, parts, images = rendered
+                        cleaned = [without_transfer_links(part).strip() for part in parts]
+                        if all(cleaned):
+                            if images:
+                                # 此次 QQ 正文已含标题及模板图片，禁止宿主在每段首尾重复拼接。
+                                # 保留普通摘要供 Markdown 被拒时回退，不改共享 Message。
+                                plain_title = f"【{values['title']}】" if values.get("title") else ""
+                                plain = "\n".join(filter(None, (plain_title, values.get("text"))))
+                                values.update(title="", image=None, text=plain or images[0])
+                            extras["formatted_texts"] = cleaned
+                            if not preflight:
+                                _report(inherited, "通用富文本", f"来源={mode}，分段={len(cleaned)}，模板图片={len(images)}")
+                except Exception as error:
+                    if not preflight:
+                        _report(inherited, "通用富文本回退", f"异常类型={type(error).__name__}，沿用宿主正文")
         if not preflight and not extras.get("formatted_texts") and not buttons:
             from .tgstyle import _DOWNLOADING_TITLE, render_downloading
             if _DOWNLOADING_TITLE.fullmatch(str(values.get("title") or "").strip()):
